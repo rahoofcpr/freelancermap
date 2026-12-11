@@ -1,5 +1,6 @@
 import os
 import re
+import gzip
 import time
 import json
 import base64
@@ -14,7 +15,7 @@ from google.genai import types
 
 # --- Configuration ---
 ROLES = ["AWS Architect", "AWS Engineer", "Cloud Specialist"]
-KEYWORDS = ["aws", "cloud", "architect", "devops", "kubernetes", "terraform"]
+KEYWORDS = ["aws", "cloud", "architect", "architekt", "devops", "kubernetes", "terraform", "azure", "gcp"]
 SHEET_NAME = "Freelancermap_Jobs"
 MODEL_ID = "gemini-3.8-flash"
 
@@ -47,6 +48,14 @@ def get_google_sheet():
     return gc.open(SHEET_NAME).sheet1
 
 
+def parse_xml_response(resp: requests.Response) -> ET.Element:
+    """Parses plain XML or gzip-compressed (.xml.gz) sitemap responses."""
+    raw = resp.content
+    if raw[:2] == b"\x1f\x8b":  # Gzip magic bytes
+        raw = gzip.decompress(raw)
+    return ET.fromstring(raw)
+
+
 def fetch_from_sitemaps(existing_urls: set[str], max_candidates: int = 25) -> list[dict]:
     """Discovers active project URLs from freelancermap's public XML sitemaps."""
     sitemap_indexes = [
@@ -63,33 +72,31 @@ def fetch_from_sitemaps(existing_urls: set[str], max_candidates: int = 25) -> li
             if resp.status_code != 200:
                 continue
 
-            root = ET.fromstring(resp.text)
+            root = parse_xml_response(resp)
             child_sitemaps = [
                 loc.text.strip()
                 for loc in root.findall(".//{*}loc")
                 if loc.text and ("project" in loc.text.lower() or "projekt" in loc.text.lower())
             ]
-            print(f"  -> Found {len(child_sitemaps)} project sub-sitemaps")
+            print(f"  -> Project sub-sitemaps: {child_sitemaps}")
 
-            for sm_url in child_sitemaps[:5]:
+            for sm_url in child_sitemaps:
                 sm_resp = requests.get(sm_url, headers=HEADERS, timeout=15)
+                print(f"  -> Fetching {sm_url} -> HTTP {sm_resp.status_code} ({len(sm_resp.content)} bytes)")
                 if sm_resp.status_code != 200:
                     continue
 
-                sm_root = ET.fromstring(sm_resp.text)
-                for url_el in sm_root.findall(".//{*}url"):
-                    loc_el = url_el.find("{*}loc")
-                    if loc_el is None or not loc_el.text:
-                        continue
+                sm_root = parse_xml_response(sm_resp)
+                all_locs = [el.text.strip() for el in sm_root.findall(".//{*}loc") if el.text]
+                print(f"     Total URLs in sub-sitemap: {len(all_locs)} | Sample: {all_locs[:2]}")
 
-                    proj_url = loc_el.text.strip()
+                for proj_url in all_locs:
                     if proj_url in seen:
                         continue
 
                     slug = proj_url.lower()
                     if any(kw in slug for kw in KEYWORDS):
                         seen.add(proj_url)
-                        # Derive readable title directly from URL slug as fallback
                         raw_slug = proj_url.rstrip("/").split("/")[-1]
                         clean_title = re.sub(r"^\d+-", "", raw_slug).replace("-", " ").title()
                         matched_urls.append({
@@ -104,9 +111,62 @@ def fetch_from_sitemaps(existing_urls: set[str], max_candidates: int = 25) -> li
                             return matched_urls
                 time.sleep(1)
         except Exception as e:
-            print(f"  -> Sitemap fetch warning for {index_url}: {e}")
+            print(f"  -> Sitemap error for {index_url}: {type(e).__name__}: {e}")
 
     return matched_urls
+
+
+def fetch_from_search_pages(existing_urls: set[str], max_candidates: int = 25) -> list[dict]:
+    """Fallback: extracts project links directly from freelancermap search pages."""
+    seen = set(existing_urls)
+    candidates = []
+    search_endpoints = [
+        ("https://www.freelancermap.com/projects", ["AWS", "Cloud", "Architect"]),
+        ("https://www.freelancermap.de/projektboerse.html", ["AWS", "Cloud"]),
+    ]
+
+    for base_url, queries in search_endpoints:
+        for q in queries:
+            try:
+                resp = requests.get(base_url, params={"query": q, "sort": "1"}, headers=HEADERS, timeout=15)
+                print(f"Search fallback {base_url}?query={q} -> HTTP {resp.status_code} ({len(resp.text)} chars)")
+                if resp.status_code != 200:
+                    continue
+
+                soup = BeautifulSoup(resp.text, "html.parser")
+                links = soup.select('a[href*="/project/"], a[href*="/projekt/"]')
+                print(f"  -> Found {len(links)} project anchors")
+
+                for link in links:
+                    href = link.get("href", "").split("?")[0]
+                    title = link.get_text(" ", strip=True)
+                    if not title or len(title) < 8:
+                        continue
+
+                    domain = "https://www.freelancermap.de" if ".de" in base_url else "https://www.freelancermap.com"
+                    full_url = f"{domain}{href}" if href.startswith("/") else href
+                    if full_url in seen:
+                        continue
+                    seen.add(full_url)
+
+                    parent = link.find_parent(["div", "article", "li"])
+                    snippet = parent.get_text(" | ", strip=True)[:350] if parent else title
+
+                    candidates.append({
+                        "search_role": q,
+                        "title": title,
+                        "company": "See listing",
+                        "location": "Remote / Check listing",
+                        "url": full_url,
+                        "snippet": snippet,
+                    })
+                    if len(candidates) >= max_candidates:
+                        return candidates
+                time.sleep(2)
+            except Exception as e:
+                print(f"  -> Search fallback error: {e}")
+
+    return candidates
 
 
 def enrich_candidate_details(candidates: list[dict]) -> list[dict]:
@@ -163,6 +223,10 @@ def main():
     print(f"Loaded {len(existing_urls)} existing URLs from sheet.")
 
     raw_candidates = fetch_from_sitemaps(existing_urls, max_candidates=20)
+    if not raw_candidates:
+        print("Sitemap keyword match returned 0 items. Trying HTML search fallback...")
+        raw_candidates = fetch_from_search_pages(existing_urls, max_candidates=20)
+
     if not raw_candidates:
         print("No new matching projects found today.")
         return
