@@ -14,9 +14,9 @@ from google.genai.errors import ServerError, ClientError
 # --- Configuration ---
 SHEET_NAME = "Freelancermap_Jobs"
 FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",  # Retry once if 3.8-flash experiences a 503 spike
 ]
 
 HEADERS = {
@@ -143,7 +143,7 @@ def rank_top_10_with_gemini(candidates: list[dict]) -> list[CuratedJob]:
                 "response_mime_type": "application/json",
                 "response_schema": TopJobsResponse,
             }
-            if "3.8" in model_id or "3-" in model_id:
+            if "3.8" in model_id:
                 config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
 
             response = client.models.generate_content(
@@ -156,7 +156,7 @@ def rank_top_10_with_gemini(candidates: list[dict]) -> list[CuratedJob]:
         except (ServerError, ClientError) as e:
             print(f"  -> {model_id} unavailable ({e}). Falling back to next model...")
             last_error = e
-            time.sleep(2)
+            time.sleep(5)
 
     raise RuntimeError(f"All Gemini fallback models failed. Last error: {last_error}")
 
