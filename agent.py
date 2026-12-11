@@ -1,10 +1,7 @@
 import os
-import re
-import gzip
 import time
 import json
 import base64
-import xml.etree.ElementTree as ET
 from datetime import datetime
 import requests
 from bs4 import BeautifulSoup
@@ -12,12 +9,15 @@ import gspread
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError, ClientError
 
 # --- Configuration ---
-ROLES = ["AWS Architect", "AWS Engineer", "Cloud Specialist"]
-KEYWORDS = ["aws", "cloud", "architect", "architekt", "devops", "kubernetes", "terraform", "azure", "gcp"]
 SHEET_NAME = "Freelancermap_Jobs"
-MODEL_ID = "gemini-3.8-flash"
+FALLBACK_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+]
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -48,80 +48,12 @@ def get_google_sheet():
     return gc.open(SHEET_NAME).sheet1
 
 
-def parse_xml_response(resp: requests.Response) -> ET.Element:
-    """Parses plain XML or gzip-compressed (.xml.gz) sitemap responses."""
-    raw = resp.content
-    if raw[:2] == b"\x1f\x8b":  # Gzip magic bytes
-        raw = gzip.decompress(raw)
-    return ET.fromstring(raw)
-
-
-def fetch_from_sitemaps(existing_urls: set[str], max_candidates: int = 25) -> list[dict]:
-    """Discovers active project URLs from freelancermap's public XML sitemaps."""
-    sitemap_indexes = [
-        "https://www.freelancermap.com/sitemap.xml",
-        "https://www.freelancermap.de/sitemap.xml",
-    ]
-    matched_urls = []
-    seen = set(existing_urls)
-
-    for index_url in sitemap_indexes:
-        try:
-            resp = requests.get(index_url, headers=HEADERS, timeout=15)
-            print(f"Sitemap index {index_url} -> HTTP {resp.status_code}")
-            if resp.status_code != 200:
-                continue
-
-            root = parse_xml_response(resp)
-            child_sitemaps = [
-                loc.text.strip()
-                for loc in root.findall(".//{*}loc")
-                if loc.text and ("project" in loc.text.lower() or "projekt" in loc.text.lower())
-            ]
-            print(f"  -> Project sub-sitemaps: {child_sitemaps}")
-
-            for sm_url in child_sitemaps:
-                sm_resp = requests.get(sm_url, headers=HEADERS, timeout=15)
-                print(f"  -> Fetching {sm_url} -> HTTP {sm_resp.status_code} ({len(sm_resp.content)} bytes)")
-                if sm_resp.status_code != 200:
-                    continue
-
-                sm_root = parse_xml_response(sm_resp)
-                all_locs = [el.text.strip() for el in sm_root.findall(".//{*}loc") if el.text]
-                print(f"     Total URLs in sub-sitemap: {len(all_locs)} | Sample: {all_locs[:2]}")
-
-                for proj_url in all_locs:
-                    if proj_url in seen:
-                        continue
-
-                    slug = proj_url.lower()
-                    if any(kw in slug for kw in KEYWORDS):
-                        seen.add(proj_url)
-                        raw_slug = proj_url.rstrip("/").split("/")[-1]
-                        clean_title = re.sub(r"^\d+-", "", raw_slug).replace("-", " ").title()
-                        matched_urls.append({
-                            "search_role": "Sitemap Match",
-                            "title": clean_title,
-                            "company": "See listing",
-                            "location": "Remote / Europe",
-                            "url": proj_url,
-                            "snippet": f"Matched URL slug: {raw_slug}",
-                        })
-                        if len(matched_urls) >= max_candidates:
-                            return matched_urls
-                time.sleep(1)
-        except Exception as e:
-            print(f"  -> Sitemap error for {index_url}: {type(e).__name__}: {e}")
-
-    return matched_urls
-
-
 def fetch_from_search_pages(existing_urls: set[str], max_candidates: int = 25) -> list[dict]:
-    """Fallback: extracts project links directly from freelancermap search pages."""
+    """Extracts active project links directly from freelancermap search pages."""
     seen = set(existing_urls)
     candidates = []
     search_endpoints = [
-        ("https://www.freelancermap.com/projects", ["AWS", "Cloud", "Architect"]),
+        ("https://www.freelancermap.com/projects", ["AWS Architect", "AWS Engineer", "Cloud Specialist", "AWS"]),
         ("https://www.freelancermap.de/projektboerse.html", ["AWS", "Cloud"]),
     ]
 
@@ -129,7 +61,7 @@ def fetch_from_search_pages(existing_urls: set[str], max_candidates: int = 25) -
         for q in queries:
             try:
                 resp = requests.get(base_url, params={"query": q, "sort": "1"}, headers=HEADERS, timeout=15)
-                print(f"Search fallback {base_url}?query={q} -> HTTP {resp.status_code} ({len(resp.text)} chars)")
+                print(f"Search {base_url}?query={q} -> HTTP {resp.status_code}")
                 if resp.status_code != 200:
                     continue
 
@@ -162,9 +94,9 @@ def fetch_from_search_pages(existing_urls: set[str], max_candidates: int = 25) -
                     })
                     if len(candidates) >= max_candidates:
                         return candidates
-                time.sleep(2)
+                time.sleep(1.5)
             except Exception as e:
-                print(f"  -> Search fallback error: {e}")
+                print(f"  -> Search error: {e}")
 
     return candidates
 
@@ -184,14 +116,14 @@ def enrich_candidate_details(candidates: list[dict]) -> list[dict]:
                 if meta_desc and meta_desc.get("content"):
                     item["snippet"] = meta_desc["content"][:350]
             enriched.append(item)
-            time.sleep(1)
+            time.sleep(0.8)
         except Exception:
             enriched.append(item)
     return enriched
 
 
 def rank_top_10_with_gemini(candidates: list[dict]) -> list[CuratedJob]:
-    """Uses a single Gemini API call to rank and select the best 10 jobs."""
+    """Ranks candidates using Gemini with automatic fallback if a model hits 503/429."""
     client = genai.Client()
 
     prompt = f"""
@@ -203,18 +135,30 @@ def rank_top_10_with_gemini(candidates: list[dict]) -> list[CuratedJob]:
     {json.dumps(candidates, indent=2)}
     """
 
-    response = client.models.generate_content(
-        model=MODEL_ID,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=TopJobsResponse,
-            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
-        ),
-    )
+    last_error = None
+    for model_id in FALLBACK_MODELS:
+        try:
+            print(f"Trying model: {model_id}...")
+            config_kwargs = {
+                "response_mime_type": "application/json",
+                "response_schema": TopJobsResponse,
+            }
+            if "3.8" in model_id or "3-" in model_id:
+                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
 
-    parsed = TopJobsResponse.model_validate_json(response.text)
-    return parsed.top_jobs[:10]
+            response = client.models.generate_content(
+                model=model_id,
+                contents=prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+            parsed = TopJobsResponse.model_validate_json(response.text)
+            return parsed.top_jobs[:10]
+        except (ServerError, ClientError) as e:
+            print(f"  -> {model_id} unavailable ({e}). Falling back to next model...")
+            last_error = e
+            time.sleep(2)
+
+    raise RuntimeError(f"All Gemini fallback models failed. Last error: {last_error}")
 
 
 def main():
@@ -222,11 +166,7 @@ def main():
     existing_urls = set(sheet.col_values(5)[1:])  # Column E holds URLs
     print(f"Loaded {len(existing_urls)} existing URLs from sheet.")
 
-    raw_candidates = fetch_from_sitemaps(existing_urls, max_candidates=20)
-    if not raw_candidates:
-        print("Sitemap keyword match returned 0 items. Trying HTML search fallback...")
-        raw_candidates = fetch_from_search_pages(existing_urls, max_candidates=20)
-
+    raw_candidates = fetch_from_search_pages(existing_urls, max_candidates=20)
     if not raw_candidates:
         print("No new matching projects found today.")
         return
