@@ -1,6 +1,7 @@
 import os
 import time
 import json
+import base64
 from datetime import datetime
 import requests
 from bs4 import BeautifulSoup
@@ -27,10 +28,11 @@ class TopJobsResponse(BaseModel):
 
 
 def get_google_sheet():
-    """Connects to Google Sheets using credentials from env var (CI/CD) or local file."""
-    creds_json = os.environ.get("GCP_SERVICE_ACCOUNT_JSON")
-    if creds_json:
-        gc = gspread.service_account_from_dict(json.loads(creds_json))
+    """Connects to Google Sheets using Base64-encoded credentials or local file."""
+    creds_b64 = os.environ.get("GCP_SERVICE_ACCOUNT_JSON")
+    if creds_b64:
+        decoded_json = base64.b64decode(creds_b64.strip()).decode("utf-8")
+        gc = gspread.service_account_from_dict(json.loads(decoded_json))
     else:
         gc = gspread.service_account(filename="service_account.json")
     return gc.open(SHEET_NAME).sheet1
@@ -105,7 +107,7 @@ def rank_top_10_with_gemini(candidates: list[dict]) -> list[CuratedJob]:
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             response_schema=TopJobsResponse,
-            temperature=0.1,
+            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
         ),
     )
 
